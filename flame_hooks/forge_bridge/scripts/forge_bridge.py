@@ -72,6 +72,65 @@ _bridge_active = False
 _announce_started = False
 
 
+# ========================================================================== #
+# Flame's thread, asked from the request thread (issue #292)
+# ========================================================================== #
+#
+# ``flame.schedule_idle_event`` called from a thread of our own can deadlock
+# Flame (2027.1, portofino, 2026-11-26; forge-streams 2026-10-26): the
+# request thread holds Python's GIL and waits in
+# ``PyEditdeskUtils::scheduleIdleEvent`` for the idle queue's mutex, while
+# Flame's thread holds that mutex in ``IdleEventQueue::run`` and waits for the
+# GIL. So no request thread calls it. The callable goes to Flame's thread as a
+# queued Qt signal (Qt posts it holding no lock the idle queue needs) and the
+# slot, on Flame's thread, calls ``schedule_idle_event`` as before. Without a
+# Qt application the direct call is the fallback.
+
+_poster_lock = threading.Lock()
+_poster = [None]
+
+
+def _main_thread_poster():
+    """The QObject on Flame's thread a queued signal reaches; made once."""
+    try:
+        from PySide6 import QtCore
+    except ImportError:
+        try:
+            from PySide2 import QtCore
+        except ImportError:
+            return None
+    app = QtCore.QCoreApplication.instance()
+    if app is None:
+        return None
+    with _poster_lock:
+        if _poster[0] is None:
+            class _Poster(QtCore.QObject):
+                call = QtCore.Signal(object)
+
+                @QtCore.Slot(object)
+                def run(self, fn):
+                    import flame as _fl
+                    _fl.schedule_idle_event(fn)
+
+            poster = _Poster()
+            if poster.thread() is not app.thread():
+                poster.moveToThread(app.thread())
+            poster.call.connect(poster.run, QtCore.Qt.QueuedConnection)
+            _poster[0] = poster
+        return _poster[0]
+
+
+def _schedule_on_main(fn):
+    """Run *fn* on Flame's thread when it is next idle, asked from any
+    thread, without calling ``schedule_idle_event`` off Flame's thread."""
+    poster = _main_thread_poster()
+    if poster is None:
+        import flame as _fl
+        _fl.schedule_idle_event(fn)
+        return
+    poster.call.emit(fn)
+
+
 def _log(msg):
     print(f"[FORGE BRIDGE] {msg}")
 
@@ -294,8 +353,7 @@ def _exec_on_main_thread(code, timeout=None):
         event.set()
 
     try:
-        import flame as _fl
-        _fl.schedule_idle_event(_run)
+        _schedule_on_main(_run)
     except Exception as e:
         return {
             "error": f"Cannot schedule main-thread execution: {e}",
@@ -442,8 +500,7 @@ def _exec_typed_operation_on_main_thread(execute, params, timeout=None):
             event.set()
 
     try:
-        import flame as _fl
-        _fl.schedule_idle_event(_run)
+        _schedule_on_main(_run)
     except Exception as exc:
         return {
             "result": None,
@@ -734,6 +791,7 @@ def app_initialized(project_name, *args, **kwargs):
 
     try:
         _init_namespace()
+        _main_thread_poster()  # made here, on Flame's thread (issue #292)
         _start_server()
         start_announce(_make_descriptor())
         _log(f"Ready — project: {project_name}")
